@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .engine import Solver
-from .models import Calibration, ConflictError, Event, ValidationError
+from .models import Calibration, ConflictError, Event, Hypothesis, ValidationError
 
 SCHEMA_VERSION = 1
 _HEAD_NAME = "HEAD"
@@ -126,13 +126,17 @@ class Store:
               "add_events": [Event...],
               "add_calibrations": [Calibration...],
               "replace_calibrations": [Calibration...],
-              "withdraw_calibrations": ["id", ...]
+              "withdraw_calibrations": ["id", ...],
+              "add_hypotheses": [Hypothesis...]
             }
+
+        ``add_hypotheses`` 引用的未知事件若在同批 ``add_events`` 中新增，同样允许；
+        名称不得为空、不得与已有或本批假设重名。
         """
         # 输入解析放在锁外也不会污染状态，但统一在锁内做更便于解释串行语义。
         with self._locked():
             snapshot = self.load_snapshot()
-            events, calibrations = self._apply_spec(snapshot, spec)
+            events, calibrations, hypotheses = self._apply_spec(snapshot, spec)
 
             # 留下的校准必须能同时成立；冲突给出一组矛盾编号，整批不写入。
             solver = Solver(calibrations.values())
@@ -148,6 +152,11 @@ class Store:
                     c.to_dict() for c in sorted(calibrations.values(), key=lambda x: x.id)
                 ],
             }
+            # 没有假设时不写该键，保持与旧版快照完全一致的形状。
+            if hypotheses:
+                new_snapshot["hypotheses"] = [
+                    h.to_dict() for h in sorted(hypotheses.values(), key=lambda x: x.name)
+                ]
             # 先写不可变快照，再切换 HEAD；HEAD 之后的崩溃只会留下一个
             # 没有被引用的快照，不会让库读到半成品。
             self._atomic_write_json(self._snapshot_path(new_version), new_snapshot)
@@ -156,10 +165,16 @@ class Store:
 
     def _apply_spec(
         self, snapshot: dict[str, Any], spec: dict[str, Any]
-    ) -> tuple[dict[str, Event], dict[str, Calibration]]:
+    ) -> tuple[dict[str, Event], dict[str, Calibration], dict[str, Hypothesis]]:
         if not isinstance(spec, dict):
             raise ValidationError("提交内容必须是 JSON 对象")
-        allowed = {"add_events", "add_calibrations", "replace_calibrations", "withdraw_calibrations"}
+        allowed = {
+            "add_events",
+            "add_calibrations",
+            "replace_calibrations",
+            "withdraw_calibrations",
+            "add_hypotheses",
+        }
         unknown = set(spec) - allowed
         if unknown:
             raise ValidationError(f"提交含未知字段: {sorted(unknown)}")
@@ -171,16 +186,21 @@ class Store:
             c["id"]: Calibration.from_dict(c)
             for c in snapshot.get("calibrations", [])
         }
+        hypotheses = {
+            h["name"]: Hypothesis.from_dict(h) for h in snapshot.get("hypotheses", [])
+        }
 
         raw_add_events = spec.get("add_events", [])
         raw_add_cals = spec.get("add_calibrations", [])
         raw_replace = spec.get("replace_calibrations", [])
         raw_withdraw = spec.get("withdraw_calibrations", [])
+        raw_add_hypotheses = spec.get("add_hypotheses", [])
         for name, value in (
             ("add_events", raw_add_events),
             ("add_calibrations", raw_add_cals),
             ("replace_calibrations", raw_replace),
             ("withdraw_calibrations", raw_withdraw),
+            ("add_hypotheses", raw_add_hypotheses),
         ):
             if not isinstance(value, list):
                 raise ValidationError(f"{name} 必须是数组")
@@ -243,7 +263,25 @@ class Store:
         calibrations.update({c.id: c for c in replace_cals})
         for cal_id in withdraw_ids:
             del calibrations[cal_id]
-        return events, calibrations
+
+        # 3) 假设：只增不改；名称非空、批内与历史均不重名；事件必须已存在
+        #    （包括同批新增的事件）。
+        new_hypotheses = [Hypothesis.from_dict(d) for d in raw_add_hypotheses]
+        seen_hypothesis_names: set[str] = set()
+        for hypothesis in new_hypotheses:
+            if hypothesis.name in seen_hypothesis_names:
+                raise ValidationError(f"本批假设名称重复: {hypothesis.name}")
+            if hypothesis.name in hypotheses:
+                raise ValidationError(f"假设名称已存在: {hypothesis.name}")
+            seen_hypothesis_names.add(hypothesis.name)
+            for group in hypothesis.groups:
+                for event_id in group:
+                    if event_id not in events:
+                        raise ValidationError(
+                            f"假设 {hypothesis.name} 引用了未知事件: {event_id}"
+                        )
+        hypotheses.update({h.name: h for h in new_hypotheses})
+        return events, calibrations, hypotheses
 
     # ------------------------------------------------------------------ #
     # 查询辅助
@@ -252,6 +290,9 @@ class Store:
         snapshot = self.load_snapshot(version)
         events = {e["id"]: Event.from_dict(e) for e in snapshot["events"]}
         calibrations = [Calibration.from_dict(c) for c in snapshot["calibrations"]]
+        hypotheses = [
+            Hypothesis.from_dict(h) for h in snapshot.get("hypotheses", [])
+        ]
         solver = Solver(calibrations)
         return LoadedVersion(
             version=int(snapshot["version"]),
@@ -259,7 +300,12 @@ class Store:
             events=events,
             calibrations={c.id: c for c in calibrations},
             solver=solver,
+            hypotheses={h.name: h for h in hypotheses},
         )
+
+    def query_hypothesis(self, name: str, version: int | None = None) -> dict[str, Any]:
+        """按名称判定一条假设；``version=None`` 用查询开始时的最新版。"""
+        return self.load_version(version).evaluate_hypothesis(name)
 
 
 class LoadedVersion:
@@ -272,12 +318,14 @@ class LoadedVersion:
         events: dict[str, Event],
         calibrations: dict[str, Calibration],
         solver: Solver,
+        hypotheses: dict[str, Hypothesis] | None = None,
     ) -> None:
         self.version = version
         self.note = note
         self.events = events
         self.calibrations = calibrations
         self.solver = solver
+        self.hypotheses = hypotheses or {}
 
     def compare(self, event1_id: str, event2_id: str) -> dict[str, Any]:
         from .compare import compare_events
@@ -289,8 +337,18 @@ class LoadedVersion:
             self.events[event1_id], self.events[event2_id], self.solver
         )
 
+    def evaluate_hypothesis(self, name: str) -> dict[str, Any]:
+        """按名称判定本版中的一条假设。"""
+        from .hypothesis import evaluate_hypothesis
+
+        if name not in self.hypotheses:
+            raise ValidationError(f"假设不存在: {name}")
+        return evaluate_hypothesis(
+            self.hypotheses[name], self.events, list(self.calibrations.values())
+        )
+
     def snapshot_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "version": self.version,
             "note": self.note,
@@ -300,6 +358,13 @@ class LoadedVersion:
                 for c in sorted(self.calibrations.values(), key=lambda x: x.id)
             ],
         }
+        # 没有假设时保持与旧版快照/导出完全一致的形状。
+        if self.hypotheses:
+            data["hypotheses"] = [
+                h.to_dict()
+                for h in sorted(self.hypotheses.values(), key=lambda x: x.name)
+            ]
+        return data
 
 
 def _empty_snapshot() -> dict[str, Any]:

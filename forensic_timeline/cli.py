@@ -100,20 +100,44 @@ def cmd_export(args: argparse.Namespace) -> int:
             raise ValidationError(f"事件对格式应为 [event1_id, event2_id]: {item!r}")
         pairs.append((item[0], item[1]))
 
+    hypotheses = list(args.hypothesis or [])
+    if args.hypotheses:
+        extra = _load_json_arg(args.hypotheses)
+        if not isinstance(extra, list) or not all(isinstance(x, str) for x in extra):
+            raise ValidationError("--hypotheses 必须是假设名称数组")
+        hypotheses.extend(extra)
+
     store = Store(args.case_dir)
     # 默认在“开始时”选当时最新版；显式指定则 pin 旧版。
     pinned = store.head_version() if args.version is None else _resolve_version(args.version)
     loaded = store.load_version(pinned)
-    export = build_export(loaded, pairs)
+    export = build_export(loaded, pairs, hypotheses)
 
     if args.output:
         Path(args.output).write_text(
             json.dumps(export, ensure_ascii=False, indent=2, sort_keys=True),
             encoding="utf-8",
         )
-        _print_json({"ok": True, "pinned_version": pinned, "output": args.output, "pair_count": len(pairs)})
+        _print_json(
+            {
+                "ok": True,
+                "pinned_version": pinned,
+                "output": args.output,
+                "pair_count": len(pairs),
+                "hypothesis_count": len(hypotheses),
+            }
+        )
     else:
         _print_json(export)
+    return 0
+
+
+def cmd_hypothesis(args: argparse.Namespace) -> int:
+    store = Store(args.case_dir)
+    loaded = store.load_version(_resolve_version(args.version))
+    result = loaded.evaluate_hypothesis(args.name)
+    result = {"version": loaded.version, **result}
+    _print_json(result)
     return 0
 
 
@@ -170,8 +194,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("case_dir")
     p.add_argument("pairs", help="事件对数组，JSON 文本、@文件 或 -")
     p.add_argument("--version", default=None, help="pin 住某一版，默认开始时的 HEAD")
+    p.add_argument(
+        "--hypothesis",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="同时导出该版的这条假设（可重复）",
+    )
+    p.add_argument(
+        "--hypotheses",
+        default=None,
+        help="同时导出的假设名称数组，JSON 文本、@文件 或 -",
+    )
     p.add_argument("--output", default=None)
     p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("hypothesis", help="按名称判定一条假设（默认最新版）")
+    p.add_argument("case_dir")
+    p.add_argument("name")
+    p.add_argument("--version", default=None, help="不指定则用查询开始时的最新版")
+    p.set_defaults(func=cmd_hypothesis)
 
     p = sub.add_parser("verify", help="读取导出包并离线重算核对")
     p.add_argument("export_file")

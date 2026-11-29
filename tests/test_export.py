@@ -72,6 +72,41 @@ class ExportTest(unittest.TestCase):
         restored = json.loads(blob)
         self.assertTrue(verify_export(restored)["ok"])
 
+    def test_export_hypothesis_with_plain_pairs(self):
+        # 沿用同一夹具：在旧证据版本上登记假设，并和普通事件对一起导出。
+        v_hyp = self.store.commit(
+            {
+                "add_hypotheses": [
+                    {
+                        "name": "e1-then-e2",
+                        "groups": [["e1"], ["e2"]],
+                        "intervals": [[60, 100]],
+                    }
+                ]
+            }
+        )
+        loaded = self.store.load_version(v_hyp)
+        export = build_export(loaded, [("e1", "e2")], ["e1-then-e2"])
+        self.assertEqual(export["pinned_version"], v_hyp)
+        self.assertEqual(export["hypotheses"], ["e1-then-e2"])
+        # 该版校准就是导出时的证据（更正后为 60~100）。
+        self.assertEqual(export["snapshot"]["calibrations"][0]["low_ms"], 60)
+
+        report = verify_export(export)
+        self.assertTrue(report["ok"], report)
+        # 普通事件对仍按原规则重算。
+        self.assertEqual(report["pair_count"], 1)
+        self.assertEqual(report["hypothesis_count"], 1)
+
+        # 后来的再次更正不改写旧包；旧包复核仍按当时证据。
+        self.store.commit(
+            {"replace_calibrations": [
+                {"id": "c1", "device_a": "A", "device_b": "B", "low_ms": -100, "high_ms": -60}
+            ]}
+        )
+        self.assertTrue(verify_export(export)["ok"])
+        self.assertEqual(export["snapshot"]["calibrations"][0]["low_ms"], 60)
+
 
 if __name__ == "__main__":
     unittest.main()

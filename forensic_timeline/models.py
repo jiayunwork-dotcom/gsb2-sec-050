@@ -67,6 +67,103 @@ class Event:
 
 
 @dataclass(frozen=True)
+class Hypothesis:
+    """一条“事件链”假设。
+
+    按顺序给出至少两组事件编号 ``groups``（每组至少一条），以及相邻两组之间的
+    闭区间 ``intervals``（非负整数毫秒，下界不大于上界）。一条链从每组各选一条
+    记录（同一编号在整条链中只用一次），并沿用案卷中每台设备的固定偏移：
+    后一条记录的真实时间减前一条，必须落入对应区间。
+
+    ``intervals[i]`` 约束 ``groups[i]`` 与 ``groups[i + 1]`` 之间的间隔。
+    """
+
+    name: str
+    groups: tuple[tuple[str, ...], ...]
+    intervals: tuple[tuple[int, int], ...]
+
+    def __post_init__(self) -> None:
+        _require_nonempty_str(self.name, "hypothesis.name")
+
+        if not isinstance(self.groups, (list, tuple)):
+            raise ValidationError(f"假设 {self.name} 的 groups 必须是数组")
+        if len(self.groups) < 2:
+            raise ValidationError(f"假设 {self.name} 至少需要两组事件")
+        normalised_groups: list[tuple[str, ...]] = []
+        for index, group in enumerate(self.groups):
+            if not isinstance(group, (list, tuple)):
+                raise ValidationError(
+                    f"假设 {self.name} 的第 {index} 组必须是事件编号数组"
+                )
+            if not group:
+                raise ValidationError(f"假设 {self.name} 的第 {index} 组不能为空")
+            members: list[str] = []
+            seen: set[str] = set()
+            for event_id in group:
+                event_id = _require_nonempty_str(
+                    event_id, f"hypothesis.groups[{index}]"
+                )
+                if event_id in seen:
+                    raise ValidationError(
+                        f"假设 {self.name} 的第 {index} 组内事件编号重复: {event_id}"
+                    )
+                seen.add(event_id)
+                members.append(event_id)
+            normalised_groups.append(tuple(members))
+        object.__setattr__(self, "groups", tuple(normalised_groups))
+
+        if not isinstance(self.intervals, (list, tuple)):
+            raise ValidationError(f"假设 {self.name} 的 intervals 必须是数组")
+        expected = len(self.groups) - 1
+        if len(self.intervals) != expected:
+            raise ValidationError(
+                f"假设 {self.name} 需要 {expected} 个相邻区间，收到 {len(self.intervals)} 个"
+            )
+        normalised_intervals: list[tuple[int, int]] = []
+        for index, interval in enumerate(self.intervals):
+            if not isinstance(interval, (list, tuple)) or len(interval) != 2:
+                raise ValidationError(
+                    f"假设 {self.name} 的第 {index} 个区间必须是 [下界, 上界]"
+                )
+            low = _require_int(interval[0], f"hypothesis.intervals[{index}].low_ms")
+            high = _require_int(interval[1], f"hypothesis.intervals[{index}].high_ms")
+            if low < 0 or high < 0:
+                raise ValidationError(
+                    f"假设 {self.name} 的第 {index} 个区间端点必须是非负整数毫秒: "
+                    f"[{low}, {high}]"
+                )
+            if low > high:
+                raise ValidationError(
+                    f"假设 {self.name} 的第 {index} 个区间下界 {low} 大于上界 {high}"
+                )
+            normalised_intervals.append((low, high))
+        object.__setattr__(self, "intervals", tuple(normalised_intervals))
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "Hypothesis":
+        if not isinstance(data, dict):
+            raise ValidationError(f"假设必须是对象，收到: {data!r}")
+        unknown = set(data) - {"name", "groups", "intervals"}
+        if unknown:
+            raise ValidationError(f"假设含未知字段: {sorted(unknown)}")
+        try:
+            return cls(
+                name=data.get("name"),
+                groups=data.get("groups"),
+                intervals=data.get("intervals"),
+            )
+        except TypeError as exc:
+            raise ValidationError(f"假设字段缺失或非法: {data!r} ({exc})") from exc
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "groups": [list(group) for group in self.groups],
+            "intervals": [list(interval) for interval in self.intervals],
+        }
+
+
+@dataclass(frozen=True)
 class Calibration:
     """一条校准记录。
 
